@@ -394,8 +394,7 @@ def build_index(out: Path) -> int:
         </a>
         <footer>
           <span class="ver">v{e(m['version'])}</span>{pre}
-          <span class="links"><a href="https://github.com/{e(m.get('owner') or owner(repo))}/{e(repo)}" target="_blank" rel="noopener">GitHub</a>{
-            f' · <a href="{e(m["homepage"])}" target="_blank" rel="noopener">Website</a>' if m.get("homepage") else ""}</span>
+          <span class="links"><a href="https://github.com/{e(m.get('owner') or owner(repo))}/{e(repo)}" target="_blank" rel="noopener">GitHub</a></span>
         </footer>
       </article>"""
 
@@ -467,7 +466,7 @@ INDEX_TEMPLATE = """<!doctype html>
   <header class="top">
     <div>
       <h1>Craft Apps</h1>
-      <p class="sub">Open-source <a href="https://github.com/storytold" style="color:inherit">ArtCraft</a> apps, running in your browser</p>
+      <p class="sub">Open-source <a href="https://github.com/storytold" style="color:inherit">ArtCraft</a> apps, running in your browser. These apps are checked daily from source and updated to latest release</p>
     </div>
     <input type="search" id="q" placeholder="Filter apps…" aria-label="Filter apps">
   </header>
