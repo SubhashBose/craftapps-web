@@ -10,7 +10,7 @@ on:
         type: boolean
         default: false
   push:
-    branches: [main]
+    branches: [master]
     paths: ["fetch_apps.py", ".github/workflows/update-pages.yml"]
 
 permissions:
