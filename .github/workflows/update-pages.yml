@@ -1,0 +1,90 @@
+name: Update apps and deploy Pages
+
+on:
+  schedule:
+    - cron: "23 4 * * *" # daily, 04:23 UTC
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Deploy even if no app has a new release"
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths: ["fetch_apps.py", ".github/workflows/update-pages.yml"]
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # lifts the API rate limit for fetch_apps.py
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: pages
+        uses: actions/configure-pages@v5
+
+      # Scheduled runs only rebuild when a release differs from what's live.
+      # Manual runs (with "force") and pushes that change the script always rebuild.
+      - id: check
+        name: Check for new releases
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ] || \
+             [ "${{ github.event_name }}" = "workflow_dispatch" -a "${{ inputs.force }}" != "true" ]; then
+            python3 fetch_apps.py --check-against "${{ steps.pages.outputs.base_url }}/apps.json" | tee check.log
+            tail -n 1 check.log >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download web builds
+        if: steps.check.outputs.changed == 'true'
+        run: python3 fetch_apps.py -o site
+
+      - name: Check Pages size limit
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          mb=$(( $(du -sb site | cut -f1) / 1000000 ))
+          echo "Site size: ${mb} MB" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$mb" -ge 1000 ]; then
+            echo "::error::Site is ${mb} MB; GitHub Pages sites are limited to 1 GB."; exit 1
+          elif [ "$mb" -ge 900 ]; then
+            echo "::warning::Site is ${mb} MB, close to the 1 GB GitHub Pages limit."
+          fi
+
+      - name: Summary
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          echo "| App | Version |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          jq -r '.[] | "| \(.name) | \(.version) |"' site/apps.json >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-pages-artifact@v4
+        if: steps.check.outputs.changed == 'true'
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    if: needs.build.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
+        with:
+          timeout: 1200000
