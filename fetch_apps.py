@@ -40,6 +40,9 @@ import zipfile
 from pathlib import Path
 
 ORG = "storytold"
+# Apps hosted outside the storytold org: {repo: owner}.
+# Example: {"solidcraft": "tangency-labs"}
+OTHER_OWNERS: dict[str, str] = {}
 UA = "craft-web-collector"
 MANIFEST = ".craft-web.json"
 
@@ -126,12 +129,16 @@ def url_exists(url: str) -> bool:
 
 # ---------------------------------------------------------------- release lookup
 
+def owner(repo: str) -> str:
+    return OTHER_OWNERS.get(repo, ORG)
+
+
 def is_prerelease_tag(tag: str) -> bool:
     return "-" in tag.lstrip("v")
 
 
 def find_release_api(repo: str, allow_pre: bool) -> dict | None:
-    releases = api_json(f"/repos/{ORG}/{repo}/releases?per_page=30")
+    releases = api_json(f"/repos/{owner(repo)}/{repo}/releases?per_page=30")
     for rel in releases:
         if rel.get("draft") or (rel.get("prerelease") and not allow_pre):
             continue
@@ -150,7 +157,7 @@ def find_release_api(repo: str, allow_pre: bool) -> dict | None:
 
 def find_release_feed(repo: str, allow_pre: bool) -> dict | None:
     """Fallback without the API: read releases.atom and probe the asset URL."""
-    feed = http_get(f"https://github.com/{ORG}/{repo}/releases.atom")
+    feed = http_get(f"https://github.com/{owner(repo)}/{repo}/releases.atom")
     ns = {"a": "http://www.w3.org/2005/Atom"}
     for entry in ET.fromstring(feed).findall("a:entry", ns):
         link = entry.find("a:link", ns)
@@ -160,7 +167,7 @@ def find_release_feed(repo: str, allow_pre: bool) -> dict | None:
         if not tag or (is_prerelease_tag(tag) and not allow_pre):
             continue
         version = tag.lstrip("v")
-        url = f"https://github.com/{ORG}/{repo}/releases/download/{tag}/{repo}-web-{version}.zip"
+        url = f"https://github.com/{owner(repo)}/{repo}/releases/download/{tag}/{repo}-web-{version}.zip"
         if url_exists(url):
             updated = entry.find("a:updated", ns)
             return {
@@ -265,6 +272,43 @@ def safe_extract(zip_path: Path, dest: Path) -> None:
                 shutil.copyfileobj(src, out)
 
 
+IMPORT_RE = re.compile(r"""(?:\bfrom|\bimport)\s*\(?\s*["'](\.{1,2}/[^"'?#]+)["']""")
+
+
+def fix_bundle(root: Path) -> list[str]:
+    """Work around packaging quirks in a freshly extracted bundle. Returns notes."""
+    notes = []
+
+    # 1. Precompressed copies (x.gz / x.br next to x): static hosts like GitHub Pages
+    #    never serve them, so they only cost space.
+    freed = 0
+    for f in list(root.rglob("*")):
+        if f.suffix in (".gz", ".br") and f.is_file() and f.with_suffix("").is_file():
+            freed += f.stat().st_size
+            f.unlink()
+    if freed:
+        notes.append(f"removed precompressed copies ({freed / 1e6:.0f} MB)")
+
+    # 2. JS modules importing relative paths that don't exist (e.g. photocraft's
+    #    app/photocraft-web.js importing ./snippets/... that ships at the root).
+    #    Copy the file from the bundle root when it exists there.
+    for js in root.rglob("*.js"):
+        try:
+            text = js.read_text(errors="replace")
+        except OSError:
+            continue
+        for spec in set(IMPORT_RE.findall(text)):
+            target = (js.parent / spec).resolve()
+            if target.exists() or root.resolve() not in target.parents:
+                continue
+            source = (root / spec.lstrip("./")).resolve()
+            if source.is_file() and root.resolve() in source.parents:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
+                notes.append(f"copied missing {target.relative_to(root.resolve())}")
+    return notes
+
+
 def read_manifest(app_dir: Path) -> dict | None:
     try:
         return json.loads((app_dir / MANIFEST).read_text())
@@ -287,9 +331,11 @@ def install(repo: str, meta: dict, rel: dict, out: Path, force: bool) -> str:
         safe_extract(zpath, stage)
         if not (stage / "index.html").exists():
             raise RuntimeError("archive has no index.html")
+        notes = fix_bundle(stage)
         title = re.search(r"<title>(.*?)</title>", (stage / "index.html").read_text(errors="replace"), re.S)
         manifest = {
             "repo": repo,
+            "owner": owner(repo),
             "name": (title.group(1).strip() if title else "") or meta["name"],
             "tagline": meta.get("tagline", ""),
             "description": meta.get("description", ""),
@@ -308,7 +354,8 @@ def install(repo: str, meta: dict, rel: dict, out: Path, force: bool) -> str:
             app_dir.rename(old)
         stage.rename(app_dir)
     before = f" (was {current['version']})" if current else ""
-    return f"{repo}: installed {rel['version']}{before}"
+    fixed = f"; {', '.join(notes)}" if notes else ""
+    return f"{repo}: installed {rel['version']}{before}{fixed}"
 
 
 # --------------------------------------------------------------------- index
@@ -347,7 +394,7 @@ def build_index(out: Path) -> int:
         </a>
         <footer>
           <span class="ver">v{e(m['version'])}</span>{pre}
-          <span class="links"><a href="https://github.com/{ORG}/{e(repo)}" target="_blank" rel="noopener">GitHub</a>{
+          <span class="links"><a href="https://github.com/{e(m.get('owner') or owner(repo))}/{e(repo)}" target="_blank" rel="noopener">GitHub</a>{
             f' · <a href="{e(m["homepage"])}" target="_blank" rel="noopener">Website</a>' if m.get("homepage") else ""}</span>
         </footer>
       </article>"""
@@ -428,7 +475,7 @@ INDEX_TEMPLATE = """<!doctype html>
 {{SECTIONS}}
     <p class="none hidden" id="none">No apps match.</p>
   </main>
-  <p class="foot">Updated {{UPDATED}} ·</p>
+  <p class="foot">Updated {{UPDATED}}</p>
 </div>
 <script>
   const q = document.getElementById('q');
