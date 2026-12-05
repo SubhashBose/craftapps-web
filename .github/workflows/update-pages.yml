@@ -75,6 +75,7 @@ jobs:
         if: steps.check.outputs.changed == 'true'
         with:
           path: site
+          retention-days: 90
 
   deploy:
     needs: build
