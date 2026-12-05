@@ -12,6 +12,13 @@ Usage:
     python3 fetch_apps.py --pre           # allow release candidates
     python3 fetch_apps.py --index-only    # just regenerate index.html
     python3 fetch_apps.py --serve         # serve ./site on http://localhost:8000
+    python3 fetch_apps.py --no-compress   # keep large files uncompressed (see below)
+
+By default large files that the page fetches itself (mainly the .wasm) are
+stored gzipped, and a small script added to each app's index.html decompresses
+them in the browser. This keeps the site under GitHub Pages' 1 GB limit, since
+Pages won't serve pre-compressed files transparently. Use --no-compress for
+hosts without a size limit.
 
 Set GITHUB_TOKEN (or be logged in with `gh`) to use the GitHub API without the
 60 requests/hour anonymous limit. Without the API the script falls back to the
@@ -23,6 +30,7 @@ Only the Python standard library is used.
 from __future__ import annotations
 
 import argparse
+import gzip
 import concurrent.futures as cf
 import html
 import json
@@ -309,6 +317,102 @@ def fix_bundle(root: Path) -> list[str]:
     return notes
 
 
+# Files the page may load with fetch(): candidates for gzip storage.
+COMPRESSIBLE = {".wasm", ".otf", ".ttf", ".onnx", ".bin", ".data", ".dat"}
+COMPRESS_MIN_SIZE = 1_000_000
+COMPRESS_MIN_SAVING = 0.10  # skip files that are already compressed
+
+# Runs before the app's own scripts. Requests for the listed files fetch "<file>.gz"
+# instead and decompress it with the browser's DecompressionStream.
+GZIP_SHIM = """<script>/* fetch_apps.py: serves gzipped files, see --no-compress */
+(() => {
+  const files = new Set(%s.map((p) => new URL(p, document.baseURI).pathname));
+  const types = { wasm: "application/wasm", otf: "font/otf", ttf: "font/ttf" };
+  const realFetch = window.fetch.bind(window);
+  window.fetch = function (input, init) {
+    let url;
+    try { url = new URL(input instanceof Request ? input.url : String(input), document.baseURI); } catch (e) {}
+    if (!url || url.origin !== location.origin || !files.has(url.pathname)) return realFetch(input, init);
+    const ext = url.pathname.split(".").pop();
+    url.pathname += ".gz";
+    const opts = Object.assign({}, init);
+    delete opts.integrity;
+    return realFetch(url, opts).then((r) => {
+      if (!r.ok) return r;
+      if (typeof DecompressionStream === "undefined") throw new Error("This browser can't decompress " + url.pathname + "; please update it.");
+      return new Response(r.body.pipeThrough(new DecompressionStream("gzip")), {
+        status: 200, statusText: "OK", headers: { "Content-Type": types[ext] || "application/octet-stream" },
+      });
+    });
+  };
+})();
+</script>
+"""
+
+
+def compress_bundle(root: Path) -> tuple[list[str], list[str]]:
+    """Gzip large files that index.html's inline scripts fetch. Returns (files, notes).
+
+    Only files named in the page's own scripts are touched: those are fetched on the main
+    thread, where the shim runs. Files loaded by workers, CSS or the browser itself are
+    left alone, so an app whose loader doesn't match is simply not compressed.
+    """
+    index = root / "index.html"
+    page = index.read_text(errors="replace")
+    scripts = "\n".join(re.findall(r"<script\b(?![^>]*\bsrc=)[^>]*>(.*?)</script>", page, re.S | re.I))
+
+    files, saved = [], 0
+    for f in sorted(root.rglob("*")):
+        if not f.is_file() or f.suffix.lower() not in COMPRESSIBLE or f.stat().st_size < COMPRESS_MIN_SIZE:
+            continue
+        rel = f.relative_to(root).as_posix()
+        if not re.search(r"""["'](?:\./)?%s["'?#]""" % re.escape(rel), scripts):
+            continue
+        gz = f.with_name(f.name + ".gz")
+        with open(f, "rb") as src, gzip.GzipFile(gz, "wb", compresslevel=9, mtime=0) as dst:
+            shutil.copyfileobj(src, dst, 1 << 20)
+        before, after = f.stat().st_size, gz.stat().st_size
+        if after > before * (1 - COMPRESS_MIN_SAVING):
+            gz.unlink()
+            continue
+        f.unlink()
+        files.append(rel)
+        saved += before - after
+    if not files:
+        return [], []
+
+    targets = {(root / r).resolve() for r in files}
+
+    def is_target(href: str) -> bool:
+        href = href.split("?")[0].split("#")[0]
+        return bool(href) and not re.match(r"[a-z]+:|//", href, re.I) and (root / href).resolve() in targets
+
+    # Preload hints for the original files would 404 (and fail their integrity hashes).
+    def drop_preload(m: re.Match) -> str:
+        href = re.search(r"""\bhref=["']([^"']+)["']""", m.group(0))
+        return "" if href and is_target(href.group(1)) else m.group(0)
+
+    page = re.sub(r"<link\b[^>]*>", drop_preload, page, flags=re.I)
+    shim = GZIP_SHIM % json.dumps(["./" + r for r in files])
+    head = re.search(r"<head\b[^>]*>", page, re.I)
+    page = page[: head.end()] + "\n" + shim + page[head.end():] if head else shim + page
+    index.write_text(page)
+
+    # Service workers that precache the files by name: point them at the .gz.
+    for js in root.rglob("*.js"):
+        text = js.read_text(errors="replace")
+        if "caches" not in text:
+            continue
+        new = text
+        for r in files:
+            for q in ('"', "'"):
+                new = new.replace(f"{q}./{r}{q}", f"{q}./{r}.gz{q}").replace(f"{q}{r}{q}", f"{q}{r}.gz{q}")
+        if new != text:
+            js.write_text(new)
+
+    return files, [f"gzipped {len(files)} file(s) (-{saved / 1e6:.0f} MB)"]
+
+
 def read_manifest(app_dir: Path) -> dict | None:
     try:
         return json.loads((app_dir / MANIFEST).read_text())
@@ -316,10 +420,11 @@ def read_manifest(app_dir: Path) -> dict | None:
         return None
 
 
-def install(repo: str, meta: dict, rel: dict, out: Path, force: bool) -> str:
+def install(repo: str, meta: dict, rel: dict, out: Path, force: bool, compress: bool) -> str:
     app_dir = out / repo
     current = read_manifest(app_dir)
-    if not force and current and current.get("version") == rel["version"] and (app_dir / "index.html").exists():
+    if (not force and current and current.get("version") == rel["version"]
+            and current.get("compress", False) == compress and (app_dir / "index.html").exists()):
         return f"{repo}: already at {rel['version']}"
 
     with tempfile.TemporaryDirectory(dir=out, prefix=f".{repo}-") as tmp:
@@ -332,6 +437,10 @@ def install(repo: str, meta: dict, rel: dict, out: Path, force: bool) -> str:
         if not (stage / "index.html").exists():
             raise RuntimeError("archive has no index.html")
         notes = fix_bundle(stage)
+        gzipped = []
+        if compress:
+            gzipped, more = compress_bundle(stage)
+            notes += more
         title = re.search(r"<title>(.*?)</title>", (stage / "index.html").read_text(errors="replace"), re.S)
         manifest = {
             "repo": repo,
@@ -346,6 +455,8 @@ def install(repo: str, meta: dict, rel: dict, out: Path, force: bool) -> str:
             "published": rel["published"],
             "source": rel["url"],
             "fetched": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "compress": compress,
+            "gzipped": gzipped,
         }
         (stage / MANIFEST).write_text(json.dumps(manifest, indent=2))
         # Swap in the new version with minimal downtime.
@@ -550,6 +661,9 @@ def main() -> int:
     ap.add_argument("--pre", action="store_true", help="allow pre-releases (release candidates)")
     ap.add_argument("--force", action="store_true", help="re-download even if up to date")
     ap.add_argument("-j", "--jobs", type=int, default=4, help="parallel downloads (default: 4)")
+    ap.add_argument("--compress", action=argparse.BooleanOptionalAction, default=True,
+                    help="store large fetched files gzipped and decompress them in the browser "
+                         "(default: on; --no-compress for hosts without GitHub Pages' 1 GB limit)")
     ap.add_argument("--index-only", action="store_true", help="only regenerate index.html")
     ap.add_argument("--check-against", metavar="URL_OR_FILE",
                     help="don't download; compare latest releases with a published apps.json "
@@ -594,7 +708,7 @@ def main() -> int:
             return check_against(args.check_against, found)
 
         with cf.ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-            futs = {pool.submit(install, r, apps[r], rel, out, args.force): r for r, rel in found.items()}
+            futs = {pool.submit(install, r, apps[r], rel, out, args.force, args.compress): r for r, rel in found.items()}
             for fut in cf.as_completed(futs):
                 try:
                     print(fut.result())
