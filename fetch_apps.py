@@ -78,8 +78,8 @@ KNOWN_APPS = {
 CATEGORIES = [
     ("Documents & office", ["pdfcraft", "wordcraft", "gridcraft", "deckcraft"]),
     ("Image & design", ["photocraft", "lightcraft", "vectorcraft", "designcraft", "figcraft"]),
+    ("Motion, video & audio", ["filmcraft", "effectcraft", "soundcraft", "anicraft"]),
     ("3D", ["texturecraft", "materialcraft", "cadcraft"]),
-    ("Motion, video & audio", ["anicraft", "filmcraft", "effectcraft", "soundcraft"]),
 ]
 
 
